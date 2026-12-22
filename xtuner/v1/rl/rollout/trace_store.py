@@ -1,3 +1,5 @@
+import os
+import zlib
 from collections import OrderedDict
 from dataclasses import replace
 from typing import Any, Dict, List, Literal, Sequence, TypedDict
@@ -78,12 +80,14 @@ class RolloutTraceStore:
         matcher: MessageMatcher | Literal["strict", "claude_code"] | None = None,
         max_nodes_per_session: int = 4096,
         max_discarded_tombstones: int = 100_000,
+        shard_count: int = 1,
     ):
         """Initialize the rollout trace store actor."""
         self.matcher: MessageMatcher = resolve_matcher(matcher)
         self.matcher_name: str = matcher_name(self.matcher)
         self.max_nodes_per_session = max_nodes_per_session
         self.max_discarded_tombstones = max_discarded_tombstones
+        self._shard_count = int(shard_count)
         self.forests: Dict[str, SessionForest] = {}
         self.objects: Dict[str, ray.ObjectRef] = {}
         self.updated_at: Dict[str, float] = {}
@@ -92,6 +96,10 @@ class RolloutTraceStore:
     def get_matcher_name(self) -> str:
         """Return the resolved matcher name bound to this singleton store."""
         return self.matcher_name
+
+    def shard_count(self) -> int:
+        """Return the declared shard count of this store deployment."""
+        return self._shard_count
 
     def _is_discarded(self, session_id: str) -> bool:
         if session_id in self._discarded_sessions:
@@ -181,7 +189,8 @@ class RolloutTraceStore:
         picker: LeafPicker | None = None,
         clean_leaf_first_tie_break: bool = False,
     ):
-        """Return exported traces, Failure when incomplete, or (traces, stats) when requested."""
+        """Return exported traces, Failure when incomplete, or (traces, stats)
+        when requested."""
         pipeline = ExportPipeline.from_legacy_flags(
             matcher=self.matcher,
             enable_last_assistant_rollback=enable_last_assistant_rollback,
@@ -296,20 +305,203 @@ def _verify_store_matcher(handle: Any, expected_name: str) -> None:
     _matcher_cache = (handle_id, actual)
 
 
-def get_store(matcher: MessageMatcher | Literal["strict", "claude_code"] | None = None):
-    """Process-local cached handle to the singleton store actor.
+_SESSION_SHARD_METHODS = frozenset(
+    {
+        "prepare_turn",
+        "commit_turn",
+        "finalize_session",
+        "export_session",
+        "export_training_trace",
+        "export_partial_training_trace",
+        "get_turn_tokens",
+    }
+)
+_SHARD0_METHODS = frozenset({"get_matcher_name", "shard_count"})
+_FANOUT_SHARD_METHODS = frozenset({"release_sessions", "list_sessions", "release_all", "get_objects"})
+_ALL_SHARD_METHODS = _SESSION_SHARD_METHODS | _SHARD0_METHODS | _FANOUT_SHARD_METHODS
 
-    Fast path: ``ray.get_actor`` from the fixed XTuner rollout namespace if
-    another caller has already created it. Slow path: create the actor under
-    the reserved ``(namespace, name)`` pair; race with concurrent creators is
-    handled by catching the "name already taken" ValueError and re-looking-up.
+
+def _configured_shard_count() -> int | None:
+    raw = os.environ.get("XTUNER_TRACE_STORE_SHARDS")
+    if raw is None:
+        return None
+    try:
+        count = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"XTUNER_TRACE_STORE_SHARDS must be a positive int, got {raw!r}") from exc
+    if count < 1:
+        raise ValueError(f"XTUNER_TRACE_STORE_SHARDS must be a positive int, got {raw!r}")
+    return count
+
+
+def _shard_actor_name(index: int) -> str:
+    return _STORE_NAME if index == 0 else f"{_STORE_NAME}_shard_{index}"
+
+
+def _session_shard_index(session_id: Any, num_shards: int) -> int:
+    return zlib.crc32(str(session_id).encode("utf-8")) % num_shards
+
+
+@ray.remote(num_cpus=0)
+def _reduce_shard_results(*chunks: Any, ordered_ids: list[Any] | None = None) -> Any:
+    """Combine parallel shard RPC results while preserving contract types."""
+    if ordered_ids is not None:
+        released: set[Any] = set()
+        for chunk in chunks:
+            released.update(chunk)
+        return [sid for sid in ordered_ids if sid in released]
+    if all(chunk is None for chunk in chunks):
+        return None
+    merged: list[Any] = []
+    for chunk in chunks:
+        merged.extend(chunk)
+    return merged
+
+
+class _ShardedMethod:
+    def __init__(self, handle: "ShardedTraceStoreHandle", name: str):
+        self._handle = handle
+        self._name = name
+
+    def remote(self, *args, **kwargs):
+        return self._handle._remote(self._name, args, kwargs)
+
+
+class ShardedTraceStoreHandle:
+    """Thin cross-node sharded handle matching ``RolloutTraceStore``'s RPC
+    surface."""
+
+    def __init__(self, shards: Sequence[Any]):
+        self._shards = tuple(shards)
+        if not self._shards:
+            raise ValueError("ShardedTraceStoreHandle requires at least one shard")
+
+    def _shard_for(self, session_id: Any):
+        return self._shards[_session_shard_index(session_id, len(self._shards))]
+
+    def _remote(self, name: str, args: tuple, kwargs: dict):
+        if name in _SESSION_SHARD_METHODS:
+            session_id = args[0] if args else kwargs["session_id"]
+            return getattr(self._shard_for(session_id), name).remote(*args, **kwargs)
+        if name in _SHARD0_METHODS:
+            return getattr(self._shards[0], name).remote(*args, **kwargs)
+        if name == "release_sessions":
+            session_ids = list(args[0] if args else kwargs["session_ids"])
+            discard = kwargs.get("discard", False)
+            ordered = list(dict.fromkeys(session_ids))
+            if not ordered:
+                return ray.put([])
+            buckets: list[list[Any]] = [[] for _ in self._shards]
+            for sid in ordered:
+                # Only the routing index stringifies the ID; buckets keep original types.
+                buckets[_session_shard_index(sid, len(self._shards))].append(sid)
+            refs = [
+                shard.release_sessions.remote(bucket, discard=discard)
+                for shard, bucket in zip(self._shards, buckets)
+                if bucket
+            ]
+            if len(refs) == 1:
+                return refs[0]
+            return _reduce_shard_results.remote(*refs, ordered_ids=ordered)
+        if name == "list_sessions":
+            refs = [shard.list_sessions.remote() for shard in self._shards]
+            return _reduce_shard_results.remote(*refs)
+        if name == "release_all":
+            refs = [shard.release_all.remote() for shard in self._shards]
+            return _reduce_shard_results.remote(*refs)
+        if name == "get_objects":
+            keys = list(args[0] if args else kwargs["keys"])
+            refs = [shard.get_objects.remote(keys) for shard in self._shards]
+            return _reduce_shard_results.remote(*refs)
+        raise AttributeError(name)
+
+    def __getattr__(self, name: str):
+        if name in _ALL_SHARD_METHODS:
+            return _ShardedMethod(self, name)
+        raise AttributeError(name)
+
+
+def _alive_cpu_node_ids() -> list[str]:
+    nodes = [node for node in ray.nodes() if node.get("Alive")]
+    cpu_nodes = [node["NodeID"] for node in nodes if node.get("Resources", {}).get("CPU", 0) > 0]
+    return sorted(cpu_nodes) or sorted(node["NodeID"] for node in nodes)
+
+
+def _validate_declared_shard_count(shard0: Any, expected: int | None) -> int:
+    declared = int(ray.get(shard0.shard_count.remote()))
+    if declared < 1:
+        raise ValueError(f"RolloutTraceStore shard 0 reported invalid shard_count={declared}")
+    if expected is not None and declared != expected:
+        raise ValueError(f"RolloutTraceStore shard count mismatch: configured {expected}, cluster declared {declared}")
+    return declared
+
+
+def _get_or_create_shard(
+    index: int,
+    *,
+    shard_count: int,
+    node_ids: list[str],
+    matcher: MessageMatcher | Literal["strict", "claude_code"] | None = None,
+) -> Any:
+    from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+    options: dict[str, Any] = {
+        "name": _shard_actor_name(index),
+        "namespace": _STORE_NAMESPACE,
+        "get_if_exists": True,
+    }
+    if node_ids:
+        options["scheduling_strategy"] = NodeAffinitySchedulingStrategy(
+            node_id=node_ids[index % len(node_ids)], soft=True
+        )
+    actor_class: Any = RolloutTraceStore
+    return actor_class.options(**options).remote(
+        matcher=matcher,
+        shard_count=shard_count,
+    )
+
+
+def _connect_or_spawn_shards(
+    shard0: Any,
+    declared: int,
+    *,
+    node_ids: list[str] | None = None,
+    matcher: MessageMatcher | Literal["strict", "claude_code"] | None = None,
+) -> tuple[Any, ...]:
+    if node_ids is None:
+        node_ids = _alive_cpu_node_ids()
+    shards = [shard0]
+    for index in range(1, declared):
+        shards.append(_get_or_create_shard(index, shard_count=declared, node_ids=node_ids, matcher=matcher))
+    return tuple(shards)
+
+
+def _discover_existing_shards(shard0: Any, declared: int) -> list[Any]:
+    """Attach only when shard 0's declared shard set is completely present."""
+    shards = [shard0]
+    for index in range(1, declared):
+        try:
+            shards.append(ray.get_actor(_shard_actor_name(index), namespace=_STORE_NAMESPACE))
+        except ValueError:
+            return []
+    return shards
+
+
+def get_store(matcher: MessageMatcher | Literal["strict", "claude_code"] | None = None):
+    """Process-local cached handle to the store actor(s).
+
+    Shard 0 always uses the reserved ``(namespace, name)`` pair; additional
+    shards are named ``<store>_shard_<i>``. ``get_if_exists=True`` attaches to
+    an existing deployment atomically, while an explicit
+    ``XTUNER_TRACE_STORE_SHARDS`` must match its declared shard count. A
+    single-shard deployment returns the raw ``ActorHandle`` with no wrapper.
 
     When an explicit ``matcher`` is given it is validated eagerly and verified
     against an existing singleton so conflicting configs fail fast. ``None``
     keeps default callers zero-overhead (no matcher RPC).
 
     Returns:
-        ActorHandle: Handle to the ``RolloutTraceStore`` actor.
+        ActorHandle: Handle to the ``RolloutTraceStore`` actor (or sharded handle).
     """
     global _handle_cache, _matcher_cache
     expected_name = matcher_name(resolve_matcher(matcher)) if matcher is not None else None
@@ -319,49 +511,43 @@ def get_store(matcher: MessageMatcher | Literal["strict", "claude_code"] | None 
         return _handle_cache
     _matcher_cache = None
 
-    try:
-        handle = ray.get_actor(_STORE_NAME, namespace=_STORE_NAMESPACE)
-    except ValueError:
-        handle = None
-    if handle is not None:
-        _handle_cache = handle
-        if expected_name is not None:
-            _verify_store_matcher(_handle_cache, expected_name)
-        return _handle_cache
-
-    import time as _time
-
-    for attempt in range(10):
-        try:
-            _handle_cache = RolloutTraceStore.options(
-                name=_STORE_NAME,
-                namespace=_STORE_NAMESPACE,
-            ).remote(matcher=matcher)
-            get_logger().info(
-                f"Initialized RolloutTraceStore singleton with matcher={expected_name or 'strict'}"
-            )
-            return _handle_cache
-        except ValueError as exc:
-            try:
-                handle = ray.get_actor(_STORE_NAME, namespace=_STORE_NAMESPACE)
-            except ValueError:
-                get_logger().debug(f"RolloutTraceStore bootstrap retry {attempt}: {exc}")
-                _time.sleep(0.2 * (attempt + 1))
-                continue
-            _handle_cache = handle
-            if expected_name is not None:
-                _verify_store_matcher(_handle_cache, expected_name)
-            return _handle_cache
-
-    raise RuntimeError(
-        f"RolloutTraceStore: failed to acquire named actor "
-        f"{_STORE_NAME!r} in namespace {_STORE_NAMESPACE!r} after retries"
+    configured = _configured_shard_count()
+    node_ids = _alive_cpu_node_ids()
+    shard0 = _get_or_create_shard(0, shard_count=configured or 1, node_ids=node_ids, matcher=matcher)
+    declared = _validate_declared_shard_count(shard0, expected=configured)
+    shard0_matcher: str | None = None
+    if expected_name is not None:
+        _verify_store_matcher(shard0, expected_name)
+        shard0_matcher = expected_name
+    if declared == 1:
+        handle: Any = shard0
+    else:
+        if shard0_matcher is None:
+            shard0_matcher = ray.get(shard0.get_matcher_name.remote())
+        effective_matcher = matcher if matcher is not None else shard0_matcher
+        shards = _connect_or_spawn_shards(shard0, declared, node_ids=node_ids, matcher=effective_matcher)
+        secondary_matchers = ray.get([shard.get_matcher_name.remote() for shard in shards[1:]])
+        for index, actual in enumerate(secondary_matchers, start=1):
+            if actual != shard0_matcher:
+                _matcher_cache = None
+                raise ValueError(
+                    f"RolloutTraceStore shard matcher mismatch: shard 0 has {shard0_matcher!r}, "
+                    f"shard {index} has {actual!r}"
+                )
+        handle = ShardedTraceStoreHandle(shards)
+    _handle_cache = handle
+    if shard0_matcher is not None:
+        _matcher_cache = (id(handle), shard0_matcher)
+    get_logger().info(
+        f"Initialized RolloutTraceStore deployment with shard_count={declared} "
+        f"and matcher={shard0_matcher or 'strict'}"
     )
+    return _handle_cache
 
 
 # reasoning rl may be not initialized
 def get_existing_store():
-    """Return the existing singleton store actor without creating one."""
+    """Return the existing store handle without creating actors."""
     global _handle_cache, _matcher_cache
     if not ray.is_initialized():
         _handle_cache = None
@@ -371,10 +557,19 @@ def get_existing_store():
         return _handle_cache
 
     _matcher_cache = None
+    configured = _configured_shard_count()
     try:
-        _handle_cache = ray.get_actor(_STORE_NAME, namespace=_STORE_NAMESPACE)
+        shard0 = ray.get_actor(_STORE_NAME, namespace=_STORE_NAMESPACE)
     except ValueError:
         return None
+    declared = _validate_declared_shard_count(shard0, expected=configured)
+    if declared == 1:
+        _handle_cache = shard0
+        return _handle_cache
+    shards = _discover_existing_shards(shard0, declared)
+    if not shards:
+        return None
+    _handle_cache = ShardedTraceStoreHandle(shards)
     return _handle_cache
 
 
