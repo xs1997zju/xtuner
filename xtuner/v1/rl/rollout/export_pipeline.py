@@ -98,7 +98,8 @@ def _materialize_chain(
     include_provenance: bool,
     include_finish_reason: bool,
 ) -> dict[str, Any]:
-    """共享单链物化核心：同时服务 export_session、export_training_trace 与 export_partial_training_trace。"""
+    """共享单链物化核心：同时服务 export_session、export_training_trace 与
+    export_partial_training_trace。"""
     if not path:
         empty: dict[str, Any] = {
             "input_ids": [],
@@ -140,7 +141,11 @@ def _materialize_chain(
         c_len = len(node.completion_ids)
         input_ids.extend(node.completion_ids)
         logprobs.extend(node.completion_logprobs)
-        versions.extend([node.model_step] * c_len)
+        if node.completion_step_spans:
+            for step, count in node.completion_step_spans:
+                versions.extend([step] * count)
+        else:
+            versions.extend([node.model_step] * c_len)
 
         if claimed is not None and node.seq in claimed:
             labels.extend([IGN] * c_len)
@@ -514,7 +519,8 @@ class ExportPipeline:
         session_id: str,
         include_tool_turns: bool = False,
     ) -> dict[str, Any]:
-        """兼容 export_partial_training_trace：取最大逻辑序 seq 回溯链并复用 _materialize_chain。"""
+        """兼容 export_partial_training_trace：取最大逻辑序 seq 回溯链并复用
+        _materialize_chain。"""
         if forest is None or not forest.nodes:
             return _materialize_chain(
                 (),
