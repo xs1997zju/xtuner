@@ -227,11 +227,15 @@ def is_complete_turn(response: dict | None, fmt: str = FMT_OPENAI) -> bool:
     if not isinstance(response, dict):
         return False
     if fmt == FMT_ANTHROPIC:
-        return response.get("type") == "message" and response.get("stop_reason") in ANTHROPIC_COMPLETE_TURN_STOP_REASONS
+        return (
+            response.get("type") == "message" and response.get("stop_reason") in ANTHROPIC_COMPLETE_TURN_STOP_REASONS
+        )
     choices = response.get("choices")
     if not isinstance(choices, list) or not choices:
         return False
-    return all(isinstance(choice, dict) and choice.get("finish_reason") in COMPLETE_TURN_FINISH_REASONS for choice in choices)
+    return all(
+        isinstance(choice, dict) and choice.get("finish_reason") in COMPLETE_TURN_FINISH_REASONS for choice in choices
+    )
 
 
 def extract_turn_finish_reason(response: dict | None, fmt: str) -> Literal["stop", "length"] | None:
@@ -468,6 +472,7 @@ def build_data_cleaner(
         "output_ids": not orig_return_token_ids,
         "prompt_token_ids": not orig_return_token_ids,
         "routed_experts": not orig_return_routed_experts,
+        "weight_version_spans": True,
     }
 
     if fmt == FMT_ANTHROPIC:
@@ -591,9 +596,7 @@ def parse_openai_stream(events: list[dict], *, saw_done: bool) -> dict | None:
                 message["choices"][0]["routed_experts"] = choice["routed_experts"]
 
             if choice.get("output_token_logprobs") is not None:
-                message["choices"][0].setdefault("output_token_logprobs", []).extend(
-                    choice["output_token_logprobs"]
-                )
+                message["choices"][0].setdefault("output_token_logprobs", []).extend(choice["output_token_logprobs"])
 
             if delta.get("reasoning_content"):
                 assistant_msg = message["choices"][0]["message"]
@@ -683,9 +686,7 @@ def parse_anthropic_stream(events: list[dict]) -> dict | None:
                 current_block["signature"] = current_block.get("signature", "") + delta.get("signature", "")
             elif dtype == "input_json_delta":
                 current_block.setdefault("type", "tool_use")
-                current_block["_partial_json"] = current_block.get("_partial_json", "") + delta.get(
-                    "partial_json", ""
-                )
+                current_block["_partial_json"] = current_block.get("_partial_json", "") + delta.get("partial_json", "")
 
             if event.get("output_ids"):
                 output_ids.extend(event["output_ids"])
@@ -767,7 +768,7 @@ def _openai_fake_sse(worker_resp: dict[str, Any]) -> list[bytes]:
         if extra_choice:
             payload_choice.update(extra_choice)
         payload = {**base, "choices": [payload_choice]}
-        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode()
 
     deltas: list[dict[str, Any]] = []
     reasoning = message.get("reasoning_content")
@@ -961,7 +962,7 @@ def _anthropic_fake_sse(worker_resp: dict[str, Any]) -> list[bytes]:
     events.append(("message_stop", {"type": "message_stop"}))
 
     return [
-        f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+        f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode()
         for event_name, payload in events
     ]
 
@@ -991,6 +992,26 @@ class AssistantTurnArtifact:
     finish_reason: Literal["stop", "length"] | None
     tool_call_count: int
     raw_routed_experts: Any | None
+    weight_version_spans: tuple[tuple[int, int], ...] = ()
+
+
+def _normalize_weight_version_spans(raw: Any) -> tuple[tuple[int, int], ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, (list, tuple)):
+        raise RuntimeError(f"weight_version_spans must be a list of [step, count] pairs; got {type(raw).__name__}")
+    spans: list[tuple[int, int]] = []
+    previous_step = -1
+    for item in raw:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise RuntimeError(f"Malformed weight_version_spans entry: {item!r}")
+        step, count = item
+        if type(step) is not int or type(count) is not int or step < 0 or count < 0 or step < previous_step:
+            raise RuntimeError(f"Malformed weight_version_spans entry: {item!r}")
+        previous_step = step
+        if count > 0:
+            spans.append((step, count))
+    return tuple(spans)
 
 
 class ProtocolAdapter:
@@ -1063,6 +1084,7 @@ class ProtocolAdapter:
             output_ids = worker_resp.get("output_ids")
             raw_lps = worker_resp.get("output_token_logprobs")
             raw_routes = worker_resp.get("routed_experts")
+            raw_spans = worker_resp.get("weight_version_spans")
         else:
             choices = worker_resp.get("choices") or []
             if not choices:
@@ -1076,6 +1098,7 @@ class ProtocolAdapter:
             output_ids = choice.get("output_ids")
             raw_lps = choice.get("output_token_logprobs")
             raw_routes = choice.get("routed_experts")
+            raw_spans = choice.get("weight_version_spans", worker_resp.get("weight_version_spans"))
 
         finish = extract_turn_finish_reason(worker_resp, fmt)
         if require_complete_finish and finish is None:
@@ -1092,6 +1115,7 @@ class ProtocolAdapter:
             finish_reason=finish,
             tool_call_count=len(assistant_msg.get("tool_calls") or ()),
             raw_routed_experts=raw_routes,
+            weight_version_spans=_normalize_weight_version_spans(raw_spans),
         )
 
     def build_worker_request(
