@@ -71,12 +71,17 @@ class TurnNode:
     multimodal_prefix_eligible: bool = False
     # 多模态模板渲染失败时为 False；用于禁用增量 R3 偏移（替代旧 Trie 的渲染前缀键）。
     template_rendered: bool = True
+    # 跨权重更新轮次中每段生成 token 的 (model_step, count) 区间；空时回退为 model_step。
+    completion_step_spans: tuple[tuple[int, int], ...] = ()
 
     def __post_init__(self) -> None:
         if len(self.completion_ids) != len(self.completion_logprobs):
             raise ValueError("completion_ids and completion_logprobs length mismatch")
         if any(not math.isfinite(lp) for lp in self.completion_logprobs):
             raise ValueError("completion_logprobs must contain only finite floats")
+        steps = self.completion_step_spans
+        if steps and sum(count for _, count in steps) != len(self.completion_ids):
+            raise ValueError("completion_step_spans token count mismatch")
 
     @classmethod
     def build_unsequenced(cls, **kwargs: Any) -> TurnNode:
@@ -224,7 +229,8 @@ class SessionForest:
         matcher: MessageMatcher,
         require_multimodal_eligible: bool = False,
     ) -> PrefixMatch:
-        """自顶向下按 MessageMatcher + tools + template_args + media_keys 找最深匹配节点。"""
+        """自顶向下按 MessageMatcher + tools + template_args + media_keys
+        找最深匹配节点。"""
         if self.phase is not SessionPhase.ACTIVE:
             return PrefixMatch.empty(rejected_phase=self.phase)
 
@@ -374,7 +380,8 @@ class SessionForest:
         return all(matcher.matches(stored, incoming) for stored, incoming in zip(full_msgs, messages))
 
     def get_turn_tokens(self, request_id: str) -> dict[str, Any]:
-        """对齐 5b3ea5b1 trace_store.get_turn_tokens：返回 output_ids 与至多 3 个前置上下文 token。"""
+        """对齐 5b3ea5b1 trace_store.get_turn_tokens：返回 output_ids 与至多 3 个前置上下文
+        token。"""
         seq = self.by_request_id.get(request_id) if request_id else None
         if seq is None:
             raise ValueError("Expected one committed leased turn")
